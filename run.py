@@ -24,8 +24,13 @@ def ask_case_sensitive() -> bool:
 
 
 def ask_strict_w5() -> bool:
-    ans = input("Искать во всех форматах (быстрее в ~4x) или строго W5 UQ? [1=все (Enter) / 2=строго W5 UQ]: ").strip()
-    return ans == "2"
+    while True:
+        ans = input("Искать во всех форматах (быстрее в ~4x) или строго W5 UQ? [1=все (Enter) / 2=строго W5 UQ]: ").strip().lower()
+        if ans in ("", "1", "все", "all", "both"):
+            return False
+        if ans in ("2", "w5", "w5 uq", "uq", "ц5"):
+            return True
+        print("Введи 1 (все форматы) или 2 (строго W5 UQ).")
 
 
 def estimate_odds(suffix: str, case_sensitive: bool) -> int:
