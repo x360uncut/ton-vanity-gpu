@@ -1,5 +1,5 @@
-nvidia-cuda-nvrtc-cu12>=12.0.0
-pynacl>=1.5.0
-pytoniq-core>=0.2.0
-ton-core>=0.7.0
-tonutils>=2.0.0
+pytoniq-core
+ton-core
+tonutils
+aiohttp
+nvidia-cuda-nvrtc-cu12; platform_system != "Darwin"

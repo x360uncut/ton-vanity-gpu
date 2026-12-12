@@ -5,4 +5,6 @@ __pycache__/
 *.dll
 *.ptx
 found_wallets.txt
+bot.env
+*.env
 .DS_Store
