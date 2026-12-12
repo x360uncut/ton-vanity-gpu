@@ -1,5 +1,6 @@
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;
 
 __constant__ uint64_t K512[80] = {
@@ -291,13 +292,54 @@ __device__ void hmac_salt_20(
     for (int i = 0; i < 8; i++) out_words[i] = st[i];
 }
 
-__device__ __forceinline__ uint64_t splitmix64(uint64_t& state) {
-    state += 0x9e3779b97f4a7c15ULL;
-    uint64_t z = state;
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-    return z ^ (z >> 31);
+__device__ __forceinline__ uint32_t rotl32(uint32_t x, int n) {
+    return (x << n) | (x >> (32 - n));
 }
+
+#define CHACHA_QR(a, b, c, d) \
+    a += b; d ^= a; d = rotl32(d, 16); \
+    c += d; b ^= c; b = rotl32(b, 12); \
+    a += b; d ^= a; d = rotl32(d, 8);  \
+    c += d; b ^= c; b = rotl32(b, 7);
+
+__device__ void chacha12_block(
+    uint64_t k0, uint64_t k1, uint64_t k2, uint64_t k3,
+    uint64_t tid, uint64_t out[8]
+) {
+    uint32_t s[16] = {
+        0x61707865U, 0x3320646eU, 0x79622d32U, 0x6b206574U,
+        (uint32_t)(k0 & 0xffffffffU), (uint32_t)(k0 >> 32),
+        (uint32_t)(k1 & 0xffffffffU), (uint32_t)(k1 >> 32),
+        (uint32_t)(k2 & 0xffffffffU), (uint32_t)(k2 >> 32),
+        (uint32_t)(k3 & 0xffffffffU), (uint32_t)(k3 >> 32),
+        (uint32_t)(tid & 0xffffffffU), (uint32_t)(tid >> 32),
+        0U, 0U
+    };
+    uint32_t x[16];
+    #pragma unroll
+    for (int i = 0; i < 16; i++) x[i] = s[i];
+
+    #pragma unroll
+    for (int i = 0; i < 6; i++) {
+        CHACHA_QR(x[0], x[4], x[8],  x[12]);
+        CHACHA_QR(x[1], x[5], x[9],  x[13]);
+        CHACHA_QR(x[2], x[6], x[10], x[14]);
+        CHACHA_QR(x[3], x[7], x[11], x[15]);
+        CHACHA_QR(x[0], x[5], x[10], x[15]);
+        CHACHA_QR(x[1], x[6], x[11], x[12]);
+        CHACHA_QR(x[2], x[7], x[8],  x[13]);
+        CHACHA_QR(x[3], x[4], x[9],  x[14]);
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        uint32_t lo = x[2 * i] + s[2 * i];
+        uint32_t hi = x[2 * i + 1] + s[2 * i + 1];
+        out[i] = ((uint64_t)hi << 32) | (uint64_t)lo;
+    }
+}
+
+#undef CHACHA_QR
 
 struct ValidCandidate {
     uint16_t indices[24];
@@ -305,7 +347,7 @@ struct ValidCandidate {
 };
 
 extern "C" __global__ void find_valid_phrases(
-    uint64_t batch_seed,
+    uint64_t k0, uint64_t k1, uint64_t k2, uint64_t k3,
     int total_phrases,
     int max_valid,
     ValidCandidate* __restrict__ out_valid,
@@ -314,16 +356,22 @@ extern "C" __global__ void find_valid_phrases(
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= total_phrases) return;
 
-    uint64_t rng = batch_seed ^ ((uint64_t)tid * 0x9e3779b97f4a7c15ULL);
-    splitmix64(rng);
+    uint64_t rnd[8];
+    chacha12_block(k0, k1, k2, k3, (uint64_t)tid, rnd);
 
     uint16_t idx[24];
     char phrase[224];
     int pos = 0;
 
     for (int i = 0; i < 24; i++) {
-        uint64_t r = splitmix64(rng);
-        uint16_t w = (uint16_t)(r & 2047ULL);
+        int bit_pos = i * 11;
+        int w_idx = bit_pos >> 6;
+        int shift = bit_pos & 63;
+        uint64_t val = rnd[w_idx] >> shift;
+        if (shift > 53) {
+            val |= rnd[w_idx + 1] << (64 - shift);
+        }
+        uint16_t w = (uint16_t)(val & 2047ULL);
         idx[i] = w;
         uint8_t wlen = WORD_LENS[w];
         for (int j = 0; j < wlen; j++) {
@@ -401,8 +449,6 @@ extern "C" __global__ void derive_seeds(
         memcpy(dst + i * 8, &v, 8);
     }
 }
-
-typedef unsigned int uint32_t;
 
 __constant__ uint32_t K256[64] = {
     0x428a2f98U,0x71374491U,0xb5c0fbcfU,0xe9b5dba5U,0x3956c25bU,0x59f111f1U,0x923f82a4U,0xab1c5ed5U,
@@ -515,7 +561,7 @@ __device__ void hmac_sha512_short(
 }
 
 extern "C" __global__ void bip39_12_derive(
-    uint64_t batch_seed,
+    uint64_t k0, uint64_t k1, uint64_t k2, uint64_t k3,
     int total_count,
     uint16_t* __restrict__ out_indices,
     uint8_t* __restrict__ out_keys
@@ -523,9 +569,10 @@ extern "C" __global__ void bip39_12_derive(
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= total_count) return;
 
-    uint64_t rng = batch_seed ^ ((uint64_t)tid * 0x9e3779b97f4a7c15ULL);
-    uint64_t e0 = splitmix64(rng);
-    uint64_t e1 = splitmix64(rng);
+    uint64_t rnd[8];
+    chacha12_block(k0, k1, k2, k3, (uint64_t)tid, rnd);
+    uint64_t e0 = rnd[0];
+    uint64_t e1 = rnd[1];
     uint8_t csum4 = sha256_first_byte_16(e0, e1) >> 4;
 
     // Split 128+4=132 bits into twelve 11-bit indices

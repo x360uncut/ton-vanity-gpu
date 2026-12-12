@@ -205,14 +205,15 @@ class CudaRunner:
             self.cuda.cuCtxDestroy_v2(self.ctx)
             self.ctx = None
 
-    def launch_find(self, batch_seed: int, total_phrases: int, max_valid: int, d_valid, d_count) -> int:
+    def launch_find(self, batch_key: bytes, total_phrases: int, max_valid: int, d_valid, d_count) -> int:
         zero = ctypes.c_int(0)
         self._chk(self.cuda.cuMemcpyHtoD_v2(d_count, ctypes.byref(zero), 4), "zero count")
-        a0, a1, a2 = ctypes.c_uint64(batch_seed), ctypes.c_int(total_phrases), ctypes.c_int(max_valid)
+        k0, k1, k2, k3 = (ctypes.c_uint64(x) for x in struct.unpack("<4Q", batch_key))
+        a1, a2 = ctypes.c_int(total_phrases), ctypes.c_int(max_valid)
         a3, a4 = ctypes.c_uint64(d_valid.value), ctypes.c_uint64(d_count.value)
-        params = (ctypes.c_void_p * 5)(
-            ctypes.addressof(a0), ctypes.addressof(a1), ctypes.addressof(a2),
-            ctypes.addressof(a3), ctypes.addressof(a4),
+        params = (ctypes.c_void_p * 8)(
+            ctypes.addressof(k0), ctypes.addressof(k1), ctypes.addressof(k2), ctypes.addressof(k3),
+            ctypes.addressof(a1), ctypes.addressof(a2), ctypes.addressof(a3), ctypes.addressof(a4),
         )
         threads = 256
         blocks = (total_phrases + threads - 1) // threads
@@ -232,11 +233,13 @@ class CudaRunner:
         self._chk(self.cuda.cuLaunchKernel(self.fn_derive, blocks, 1, 1, threads, 1, 1, 0, None, params, None), "launch_derive")
         self._chk(self.cuda.cuCtxSynchronize(), "sync derive")
 
-    def launch_bip39(self, batch_seed: int, total_count: int, d_indices, d_keys):
-        a0, a1 = ctypes.c_uint64(batch_seed), ctypes.c_int(total_count)
+    def launch_bip39(self, batch_key: bytes, total_count: int, d_indices, d_keys):
+        k0, k1, k2, k3 = (ctypes.c_uint64(x) for x in struct.unpack("<4Q", batch_key))
+        a1 = ctypes.c_int(total_count)
         a2, a3 = ctypes.c_uint64(d_indices.value), ctypes.c_uint64(d_keys.value)
-        params = (ctypes.c_void_p * 4)(
-            ctypes.addressof(a0), ctypes.addressof(a1), ctypes.addressof(a2), ctypes.addressof(a3)
+        params = (ctypes.c_void_p * 7)(
+            ctypes.addressof(k0), ctypes.addressof(k1), ctypes.addressof(k2), ctypes.addressof(k3),
+            ctypes.addressof(a1), ctypes.addressof(a2), ctypes.addressof(a3),
         )
         threads = 256
         blocks = (total_count + threads - 1) // threads
@@ -317,7 +320,7 @@ def run_self_test(runner: CudaRunner, cpu_lib):
     cnt = 64
     d_idx = runner.alloc(cnt * 12 * 2)
     d_keys = runner.alloc(cnt * 32)
-    runner.launch_bip39(0xCAFEBABE12345678, cnt, d_idx, d_keys)
+    runner.launch_bip39(bytes.fromhex("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"), cnt, d_idx, d_keys)
     h_idx = (ctypes.c_uint16 * (cnt * 12))()
     h_keys = (ctypes.c_uint8 * (cnt * 32))()
     runner.dtoh(h_idx, d_idx, cnt * 12 * 2)
@@ -343,7 +346,7 @@ def run_self_test(runner: CudaRunner, cpu_lib):
     d_valid = runner.alloc(256 * cand_size)
     d_count = runner.alloc(4)
     d_seeds = runner.alloc(256 * 32)
-    vcnt = runner.launch_find(0x123456789ABCDEF0, 2048, 256, d_valid, d_count)
+    vcnt = runner.launch_find(bytes.fromhex("ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"), 2048, 256, d_valid, d_count)
     runner.launch_derive(d_valid, vcnt, d_seeds)
     h_valid = (ctypes.c_uint8 * (vcnt * cand_size))()
     h_seeds = (ctypes.c_uint8 * (vcnt * 32))()
@@ -424,10 +427,10 @@ def run_search(args):
 
         while True:
             t0 = time.time()
-            seed64 = int.from_bytes(secrets.token_bytes(8), "little")
+            batch_key = secrets.token_bytes(32)
 
             if args.mode == "bip39":
-                runner.launch_bip39(seed64, batch, d_idx, d_keys)
+                runner.launch_bip39(batch_key, batch, d_idx, d_keys)
                 runner.dtoh(h_keys, d_keys, batch * 32)
                 cnt = batch
                 nhits = cpu_lib.check_batch_mt(
@@ -447,7 +450,7 @@ def run_search(args):
                             if args.count > 0 and found >= args.count:
                                 return
             else:
-                cnt = runner.launch_find(seed64, batch, max_valid, d_valid, d_count)
+                cnt = runner.launch_find(batch_key, batch, max_valid, d_valid, d_count)
                 runner.launch_derive(d_valid, cnt, d_seeds)
                 runner.dtoh(h_seeds, d_seeds, cnt * 32)
                 nhits = cpu_lib.check_batch_mt(

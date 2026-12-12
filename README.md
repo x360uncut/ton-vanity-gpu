@@ -6,7 +6,7 @@ GPU-accelerated TON vanity wallet generator that outputs ready-to-import **12-wo
 
 Instead of brute-forcing raw Ed25519 private keys (which cannot be converted back into a 12/24-word seed phrase), this tool runs a hybrid GPU + multi-threaded CPU pipeline:
 
-1. **GPU (`ton_pbkdf2.cu`)** - compiled at runtime via `libnvrtc` (no `nvcc` toolkit installation required). Generates valid mnemonic phrases and runs `PBKDF2-HMAC-SHA512` (2048 rounds + SLIP-0010 `m/44'/607'/0'` for `bip39`, or 390 + 100,000 rounds with midstate precomputation for `ton24`).
+1. **GPU (`ton_pbkdf2.cu`)** - compiled at runtime via `libnvrtc` (no `nvcc` toolkit installation required). Expands a 256-bit CSPRNG key (`secrets.token_bytes(32)`) per batch via `ChaCha12` into valid mnemonic phrases and runs `PBKDF2-HMAC-SHA512` (2048 rounds + SLIP-0010 `m/44'/607'/0'` for `bip39`, or 390 + 100,000 rounds with midstate precomputation for `ton24`).
 2. **CPU (`check_cpu.c`)** - auto-compiled `libsodium` + `OpenSSL` multi-threaded checker that derives Ed25519 public keys, computes `StateInit` hashes (`W5` / `v4r2`), encodes `UQ`/`EQ` addresses with `CRC16-CCITT`, and matches the target suffix.
 3. **Verification (`ton_vanity.py`)** - double-checks every match against `tonutils` before printing and saving to `found_wallets.txt`.
 
