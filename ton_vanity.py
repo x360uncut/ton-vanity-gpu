@@ -277,7 +277,9 @@ W4_CODE_HASH = _REF_W4.state_init.code.hash
 W4_CODE_DEPTH = _REF_W4.state_init.code._depths[0]
 
 
-def verify_and_log(phrase_words: list[str], mode: str, ver_num: int, bounce: int, out_file: str) -> bool:
+def verify_and_log(
+    phrase_words: list[str], mode: str, ver_num: int, bounce: int, out_file: str, elapsed_s: float = 0.0
+) -> bool:
     cls = WalletV5R1 if ver_num == 5 else WalletV4R2
     version_str = "W5" if ver_num == 5 else "v4r2"
     if mode == "bip39":
@@ -294,12 +296,14 @@ def verify_and_log(phrase_words: list[str], mode: str, ver_num: int, bounce: int
     matched = eq if bounce else uq
 
     phrase = " ".join(phrase_words)
+    time_line = f"TIME: {elapsed_s:.2f}s\n" if elapsed_s > 0 else ""
     msg = (
         f"\n{'='*64}\n"
         f"FOUND [{mode.upper()} | {version_str}] {matched}\n"
         f"UQ (non-bounceable): {uq}\n"
         f"EQ (bounceable):     {eq}\n"
         f"{len(phrase_words)} WORDS: {phrase}\n"
+        f"{time_line}"
         f"{'='*64}\n"
     )
     print(msg, flush=True)
@@ -370,41 +374,33 @@ def validate_args(args):
         raise SystemExit("Error: --count must be >= 0.")
 
 
-def main():
-    parser = argparse.ArgumentParser(description="TON GPU Vanity Wallet Generator (Tonkeeper 12-word BIP39 or 24-word)")
-    parser.add_argument("--mode", choices=["bip39", "ton24"], default="bip39", help="bip39 (12 words, 100x faster) or ton24 (24 words)")
-    parser.add_argument("--suffix", default="osint", help="Target address suffix (case-insensitive)")
-    parser.add_argument("--version", choices=["w5", "v4r2", "both"], default="both", help="Wallet version")
-    parser.add_argument("--bounceable", choices=["uq", "eq", "both"], default="both", help="Check UQ, EQ or both")
-    parser.add_argument("--batch", type=int, default=0, help="Batch size (default: 262144 for bip39, 2097152 for ton24)")
-    parser.add_argument("--threads", type=int, default=os.cpu_count() or 8, help="CPU checker threads")
-    parser.add_argument("--sleep", type=float, default=0.0, help="Cooldown sleep in seconds between batches")
-    parser.add_argument("--count", type=int, default=1, help="Stop after finding N wallets (0 = infinite)")
-    parser.add_argument("--out", default="found_wallets.txt", help="Output file")
-    parser.add_argument("--test", action="store_true", help="Run GPU vs CPU self-test and exit")
-    args = parser.parse_args()
+def run_search(args):
     validate_args(args)
-
     cu_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ton_pbkdf2.cu")
     runner = CudaRunner(cu_path)
     try:
         cpu_lib = load_cpu_checker()
-        if args.test:
+        if getattr(args, "test", False):
             run_self_test(runner, cpu_lib)
             return
 
         batch = args.batch if args.batch > 0 else (262144 if args.mode == "bip39" else 2097152)
-        target = args.suffix.lower().encode("ascii")
+        case_sensitive = getattr(args, "case_sensitive", False)
+        suffix_str = args.suffix if case_sensitive else args.suffix.lower()
+        target = suffix_str.encode("ascii")
         flags = (1 if args.version in ("w5", "both") else 0) | (2 if args.version in ("v4r2", "both") else 0)
         flags |= (4 if args.bounceable in ("uq", "both") else 0) | (8 if args.bounceable in ("eq", "both") else 0)
+        if case_sensitive:
+            flags |= 16
 
         w5h = (ctypes.c_uint8 * 32).from_buffer_copy(W5_CODE_HASH)
         w4h = (ctypes.c_uint8 * 32).from_buffer_copy(W4_CODE_HASH)
         max_hits = 64
         hits = (VanityHit * max_hits)()
 
+        cs_label = "exact-case" if case_sensitive else "ignore-case"
         print(
-            f"Searching '...{args.suffix.lower()}' | mode={args.mode} | version={args.version} | format={args.bounceable} | batch={batch:,}",
+            f"Searching '...{suffix_str}' ({cs_label}) | mode={args.mode} | version={args.version} | format={args.bounceable} | batch={batch:,}",
             flush=True,
         )
 
@@ -446,7 +442,7 @@ def main():
                     for k in range(nhits):
                         h = hits[k]
                         phrase = [words[h_idx[h.idx * 12 + j]] for j in range(12)]
-                        if verify_and_log(phrase, "bip39", h.ver, h.bounce, args.out):
+                        if verify_and_log(phrase, "bip39", h.ver, h.bounce, args.out, time.time() - t_start):
                             found += 1
                             if args.count > 0 and found >= args.count:
                                 return
@@ -467,7 +463,7 @@ def main():
                     for k in range(nhits):
                         h = hits[k]
                         idxs = struct.unpack_from("<24H", valid_bytes, h.idx * cand_size)
-                        if verify_and_log([words[j] for j in idxs], "ton24", h.ver, h.bounce, args.out):
+                        if verify_and_log([words[j] for j in idxs], "ton24", h.ver, h.bounce, args.out, time.time() - t_start):
                             found += 1
                             if args.count > 0 and found >= args.count:
                                 return
@@ -483,6 +479,23 @@ def main():
                 time.sleep(args.sleep)
     finally:
         runner.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="TON GPU Vanity Wallet Generator (Tonkeeper 12-word BIP39 or 24-word)")
+    parser.add_argument("--mode", choices=["bip39", "ton24"], default="bip39", help="bip39 (12 words, 100x faster) or ton24 (24 words)")
+    parser.add_argument("--suffix", default="osint", help="Target address suffix")
+    parser.add_argument("--case-sensitive", action="store_true", help="Match exact letter case")
+    parser.add_argument("--version", choices=["w5", "v4r2", "both"], default="both", help="Wallet version")
+    parser.add_argument("--bounceable", choices=["uq", "eq", "both"], default="both", help="Check UQ, EQ or both")
+    parser.add_argument("--batch", type=int, default=0, help="Batch size (default: 262144 for bip39, 2097152 for ton24)")
+    parser.add_argument("--threads", type=int, default=os.cpu_count() or 8, help="CPU checker threads")
+    parser.add_argument("--sleep", type=float, default=0.0, help="Cooldown sleep in seconds between batches")
+    parser.add_argument("--count", type=int, default=1, help="Stop after finding N wallets (0 = infinite)")
+    parser.add_argument("--out", default="found_wallets.txt", help="Output file")
+    parser.add_argument("--test", action="store_true", help="Run GPU vs CPU self-test and exit")
+    args = parser.parse_args()
+    run_search(args)
 
 
 if __name__ == "__main__":

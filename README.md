@@ -41,7 +41,12 @@ python ton_vanity.py --test
 
 ## Usage
 
-Search for a 12-word BIP39 wallet ending in `osint` (case-insensitive, checks `W5` + `v4r2` and `UQ` + `EQ`):
+Interactive mode (prompts for suffix, case sensitivity, and wallet mode):
+```bash
+python run.py
+```
+
+Or run via CLI - search for a 12-word BIP39 wallet ending in `osint` (case-insensitive, checks `W5` + `v4r2` and `UQ` + `EQ`):
 ```bash
 python ton_vanity.py --suffix osint
 ```
@@ -64,7 +69,8 @@ python ton_vanity.py --suffix osint --sleep 0.1
 ### CLI Options
 
 - `--mode {bip39,ton24}` - `bip39` (12 words, default) or `ton24` (24 words)
-- `--suffix STR` - target address suffix (1-48 base64url chars, case-insensitive)
+- `--suffix STR` - target address suffix (1-48 base64url chars)
+- `--case-sensitive` - match exact letter case (default: case-insensitive)
 - `--version {w5,v4r2,both}` - wallet contract version (default: `both`)
 - `--bounceable {uq,eq,both}` - address format `UQ`, `EQ`, or `both` (default: `both`)
 - `--batch N` - GPU batch size (default: `262144` for `bip39`, `2097152` for `ton24`)

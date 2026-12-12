@@ -29,12 +29,12 @@ static void encode_b64url_36(const uint8_t raw[36], char out[48]) {
     }
 }
 
-static int ends_with_ci(const char addr[48], const char *suffix, int slen) {
+static int matches_suffix(const char addr[48], const char *suffix, int slen, int case_sensitive) {
     int off = 48 - slen;
     for (int i = 0; i < slen; i++) {
         char a = addr[off + i];
         char b = suffix[i];
-        if (a >= 'A' && a <= 'Z') a += 32;
+        if (!case_sensitive && a >= 'A' && a <= 'Z') a += 32;
         if (a != b) return 0;
     }
     return 1;
@@ -52,7 +52,7 @@ typedef struct {
     int end;
     const char *suffix;
     int slen;
-    int flags; // bit0: w5, bit1: w4, bit2: uq, bit3: eq
+    int flags; // bit0: w5, bit1: w4, bit2: uq, bit3: eq, bit4: case_sensitive
     const uint8_t *w5_code_hash;
     uint16_t w5_code_depth;
     const uint8_t *w4_code_hash;
@@ -77,7 +77,7 @@ static void check_addr(
         raw[35] = (uint8_t)(crc & 0xff);
         char b64[48];
         encode_b64url_36(raw, b64);
-        if (ends_with_ci(b64, wa->suffix, wa->slen)) {
+        if (matches_suffix(b64, wa->suffix, wa->slen, wa->flags & 16)) {
             int slot = atomic_fetch_add_explicit(wa->hit_count, 1, memory_order_relaxed);
             if (slot < wa->max_hits) {
                 wa->hits[slot].idx = idx;
