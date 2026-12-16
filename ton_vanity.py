@@ -14,6 +14,7 @@ import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from typing import Optional
 
 from pytoniq_core.crypto.keys import mnemonic_is_valid, words
 from ton_core import (
@@ -24,6 +25,12 @@ from ton_core import (
     ton_mnemonic_is_valid,
 )
 from tonutils.contracts import WalletV4R2, WalletV5R1
+from wallet_tg import (
+    TRAMPOLINE_CODE_HASH,
+    generate_signing_words,
+    phrase_to_keypair,
+    wallet_tg_address,
+)
 
 BASE64URL_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 IS_WINDOWS = sys.platform == "win32"
@@ -554,8 +561,9 @@ class PythonCpuChecker:
         import base64
         return base64.urlsafe_b64encode(raw).decode("ascii")
 
-    def check_batch_mt(
-        self, seeds_buf, count: int, suffix: bytes, slen: int, flags: int,
+    def _run_check(
+        self, seeds_buf, count: int, suffix: Optional[bytes], slen: int,
+        pat_pos, pat_chars: Optional[bytes], pat_len: int, flags: int,
         w5_hash_buf, w5_depth: int, w4_hash_buf, w4_depth: int,
         nthreads: int, out_hits, max_hits: int,
     ) -> int:
@@ -564,17 +572,40 @@ class PythonCpuChecker:
         seeds = bytes(seeds_buf)[: count * 32]
         w5_hash = bytes(w5_hash_buf)[:32]
         w4_hash = bytes(w4_hash_buf)[:32]
-        suf_str = suffix.decode("ascii")
         case_sensitive = bool(flags & 16)
-        if not case_sensitive:
-            suf_str = suf_str.lower()
+        is_testnet = 0x80 if (flags & 64) else 0x00
+
+        if pat_pos is not None:
+            checks = [(pat_pos[i], chr(pat_chars[i]) if case_sensitive else chr(pat_chars[i]).lower()) for i in range(pat_len)]
+            def matches(addr: str) -> bool:
+                s = addr if case_sensitive else addr.lower()
+                return all(s[p] == ch for p, ch in checks)
+        else:
+            suf_str = suffix.decode("ascii")
+            if not case_sensitive:
+                suf_str = suf_str.lower()
+            def matches(addr: str) -> bool:
+                tail = addr[-slen:] if case_sensitive else addr[-slen:].lower()
+                return tail == suf_str
 
         w5_prefix = bytes((0x00, 0x51, 0x80, 0x00, 0x00, 0x00, 0x3F, 0xFF, 0xFF, 0x88))
         w5_si_hdr = bytes((0x02, 0x01, 0x34, w5_depth >> 8, w5_depth & 0xFF, 0, 0)) + w5_hash
         w4_prefix = bytes((0x00, 0x51, 0x00, 0x00, 0x00, 0x00, 0x29, 0xA9, 0xA3, 0x17))
         w4_si_hdr = bytes((0x02, 0x01, 0x34, w4_depth >> 8, w4_depth & 0xFF, 0, 0)) + w4_hash
+        tg_sub = 0xFD if (flags & 64) else 0x11
+        tg_prefix = bytes((0x00, 0x52, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7F, 0xFF, 0x7F, tg_sub))
+        tg_si_hdr = bytes((0x02, 0x01, 0x34, 0, 0, 0, 0)) + TRAMPOLINE_CODE_HASH
 
         hits: list[tuple[int, int, int]] = []
+
+        def check_acc(acc: bytes, ver: int, idx: int, local_hits: list):
+            for b in (0, 1):
+                if (b == 0 and (flags & 4)) or (b == 1 and (flags & 8)):
+                    raw = bytes(((0x11 if b else 0x51) | is_testnet, 0x00)) + acc
+                    crc = self._crc16_ccitt(raw)
+                    addr = self._b64url_36(raw + crc.to_bytes(2, "big"))
+                    if matches(addr):
+                        local_hits.append((idx, ver, b))
 
         def worker(rng: range):
             local_hits = []
@@ -585,26 +616,13 @@ class PythonCpuChecker:
                         ((pk[i - 1] & 1) << 7) | (pk[i] >> 1) for i in range(1, 32)
                     ) + bytes([((pk[31] & 1) << 7) | 0x20])
                     dhash = hashlib.sha256(w5_prefix + b10).digest()
-                    acc = hashlib.sha256(w5_si_hdr + dhash).digest()
-                    for b in (0, 1):
-                        if (b == 0 and (flags & 4)) or (b == 1 and (flags & 8)):
-                            raw = bytes((0x11 if b else 0x51, 0x00)) + acc
-                            crc = self._crc16_ccitt(raw)
-                            addr = self._b64url_36(raw + crc.to_bytes(2, "big"))
-                            tail = addr[-slen:] if case_sensitive else addr[-slen:].lower()
-                            if tail == suf_str:
-                                local_hits.append((idx, 5, b))
+                    check_acc(hashlib.sha256(w5_si_hdr + dhash).digest(), 5, idx, local_hits)
                 if flags & 2:
                     dhash = hashlib.sha256(w4_prefix + pk + b"\x40").digest()
-                    acc = hashlib.sha256(w4_si_hdr + dhash).digest()
-                    for b in (0, 1):
-                        if (b == 0 and (flags & 4)) or (b == 1 and (flags & 8)):
-                            raw = bytes((0x11 if b else 0x51, 0x00)) + acc
-                            crc = self._crc16_ccitt(raw)
-                            addr = self._b64url_36(raw + crc.to_bytes(2, "big"))
-                            tail = addr[-slen:] if case_sensitive else addr[-slen:].lower()
-                            if tail == suf_str:
-                                local_hits.append((idx, 4, b))
+                    check_acc(hashlib.sha256(w4_si_hdr + dhash).digest(), 4, idx, local_hits)
+                if flags & 32:
+                    dhash = hashlib.sha256(tg_prefix + pk).digest()
+                    check_acc(hashlib.sha256(tg_si_hdr + dhash).digest(), 6, idx, local_hits)
             return local_hits
 
         workers = max(1, min(nthreads, count))
@@ -619,6 +637,26 @@ class PythonCpuChecker:
         for i in range(n):
             out_hits[i].idx, out_hits[i].ver, out_hits[i].bounce = hits[i]
         return n
+
+    def check_batch_mt(
+        self, seeds_buf, count: int, suffix: bytes, slen: int, flags: int,
+        w5_hash_buf, w5_depth: int, w4_hash_buf, w4_depth: int,
+        nthreads: int, out_hits, max_hits: int,
+    ) -> int:
+        return self._run_check(
+            seeds_buf, count, suffix, slen, None, None, 0, flags,
+            w5_hash_buf, w5_depth, w4_hash_buf, w4_depth, nthreads, out_hits, max_hits,
+        )
+
+    def check_pattern_mt(
+        self, seeds_buf, count: int, pat_pos, pat_chars: bytes, pat_len: int, flags: int,
+        w5_hash_buf, w5_depth: int, w4_hash_buf, w4_depth: int,
+        nthreads: int, out_hits, max_hits: int,
+    ) -> int:
+        return self._run_check(
+            seeds_buf, count, None, 0, pat_pos, pat_chars, pat_len, flags,
+            w5_hash_buf, w5_depth, w4_hash_buf, w4_depth, nthreads, out_hits, max_hits,
+        )
 
 
 def load_cpu_checker():
@@ -636,11 +674,21 @@ def load_cpu_checker():
         cc = os.environ.get("CC") or shutil.which("gcc") or shutil.which("clang")
         cl = shutil.which("cl") if IS_WINDOWS else None
         if cc:
-            cmd = [cc, "-O3", "-shared"]
+            base_cmd = [cc, "-O3", "-shared"]
             if not IS_WINDOWS:
-                cmd.extend(["-fPIC", "-pthread"])
-            cmd.extend([c_path, "-o", lib_path])
-            subprocess.check_call(cmd)
+                base_cmd.extend(["-fPIC", "-pthread"])
+            built = False
+            if not IS_WINDOWS:
+                try:
+                    subprocess.check_call(
+                        base_cmd + ["-march=native", "-DUSE_LIBSODIUM", c_path, "-o", lib_path, "-lsodium"],
+                        stderr=subprocess.DEVNULL,
+                    )
+                    built = True
+                except subprocess.CalledProcessError:
+                    built = False
+            if not built:
+                subprocess.check_call(base_cmd + [c_path, "-o", lib_path])
         elif cl:
             tmp_dir = tempfile.gettempdir()
             obj_path = os.path.join(tmp_dir, "ton_vanity_check_cpu.obj")
@@ -661,6 +709,14 @@ def load_cpu_checker():
         ctypes.c_int, ctypes.POINTER(VanityHit), ctypes.c_int,
     ]
     lib.check_batch_mt.restype = ctypes.c_int
+    lib.check_pattern_mt.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8), ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint16,
+        ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint16,
+        ctypes.c_int, ctypes.POINTER(VanityHit), ctypes.c_int,
+    ]
+    lib.check_pattern_mt.restype = ctypes.c_int
     return lib
 
 
@@ -696,9 +752,110 @@ W4_CODE_HASH = _REF_W4.state_init.code.hash
 W4_CODE_DEPTH = _REF_W4.state_init.code._depths[0]
 
 
+def build_pattern_arrays(
+    prefix: str = "", suffix: str = "", mask: str = "", case_sensitive: bool = False
+) -> tuple[list[int], bytes, str]:
+    """Build (positions[0..47], expected_chars, display_label) for prefix/suffix/mask."""
+    pos_map: dict[int, str] = {}
+
+    if mask:
+        if len(mask) != 48:
+            raise ValueError("Mask must be exactly 48 characters (use '.' or '*' for wildcards)")
+        for i, ch in enumerate(mask):
+            if ch in (".", "*"):
+                continue
+            if ch not in BASE64URL_CHARS:
+                raise ValueError(f"Mask contains invalid base64url char: {ch!r}")
+            if i < 2:
+                raise ValueError("Mask positions 0..1 are fixed prefix (UQ/EQ/0Q); use '.' or '*' there")
+            if i == 2 and ch.upper() not in ("A", "B", "C", "D"):
+                raise ValueError("3rd address character (position 2) can only be A-D")
+            pos_map[i] = ch if case_sensitive else ch.lower()
+
+    if prefix:
+        bad = [c for c in prefix if c not in BASE64URL_CHARS]
+        if bad:
+            raise ValueError(f"Prefix contains invalid base64url chars: {bad}")
+        if len(prefix) > 46:
+            raise ValueError("Prefix length must be 1..46")
+        if prefix[0].upper() not in ("A", "B", "C", "D"):
+            raise ValueError("1st prefix character (3rd char of address) can only be A-D")
+        for i, ch in enumerate(prefix):
+            p = 2 + i
+            v = ch if case_sensitive else ch.lower()
+            if p in pos_map and pos_map[p] != v:
+                raise ValueError(f"Conflicting pattern char at position {p}")
+            pos_map[p] = v
+
+    if suffix:
+        bad = [c for c in suffix if c not in BASE64URL_CHARS]
+        if bad:
+            raise ValueError(f"Suffix contains invalid base64url chars: {bad}")
+        if len(suffix) > 46:
+            raise ValueError("Suffix length must be 1..46")
+        off = 48 - len(suffix)
+        for i, ch in enumerate(suffix):
+            p = off + i
+            v = ch if case_sensitive else ch.lower()
+            if p in pos_map and pos_map[p] != v:
+                raise ValueError(f"Conflicting pattern char at position {p}")
+            pos_map[p] = v
+
+    if not pos_map:
+        raise ValueError("Specify --suffix, --prefix, or --mask")
+
+    positions = sorted(pos_map.keys())
+    chars = "".join(pos_map[p] for p in positions).encode("ascii")
+    if mask:
+        label = mask
+    elif prefix and suffix:
+        label = f"UQ{prefix}...{suffix}"
+    elif prefix:
+        label = f"UQ{prefix}..."
+    else:
+        label = f"...{suffix}"
+    return positions, chars, label
+
+
 def verify_and_log(
-    phrase_words: list[str], mode: str, ver_num: int, bounce: int, out_file: str, elapsed_s: float = 0.0
+    phrase_words: list[str],
+    mode: str,
+    ver_num: int,
+    bounce: int,
+    out_file: str,
+    elapsed_s: float = 0.0,
+    network: str = "mainnet",
 ) -> bool:
+    is_test = network == "testnet"
+    time_line = f"TIME: {elapsed_s:.2f}s\n" if elapsed_s > 0 else ""
+
+    if ver_num == 6:
+        if not multichain_mnemonic_is_valid(phrase_words) or ton_mnemonic_is_valid(phrase_words):
+            return False
+        _, anchor_pub = phrase_to_keypair(phrase_words)
+        uq = wallet_tg_address(anchor_pub, network=network, bounceable=False)
+        eq = wallet_tg_address(anchor_pub, network=network, bounceable=True)
+        matched = eq if bounce else uq
+        signing_words = generate_signing_words()
+        anchor_str = " ".join(phrase_words)
+        signing_str = " ".join(signing_words)
+        full24_str = f"{anchor_str} {signing_str}"
+        msg = (
+            f"\n{'='*64}\n"
+            f"FOUND [BIP39 | WalletTg | {network}] {matched}\n"
+            f"UQ (non-bounceable): {uq}\n"
+            f"EQ (bounceable):     {eq}\n"
+            f"ANCHOR (12 words):   {anchor_str}\n"
+            f"SIGNING (12 words):  {signing_str}\n"
+            f"24 WORDS (TG Wallet): {full24_str}\n"
+            f"{time_line}"
+            f"{'='*64}\n"
+        )
+        print(msg, flush=True)
+        with open(out_file, "a", encoding="utf-8") as f:
+            f.write(msg)
+        return True
+
     cls = WalletV5R1 if ver_num == 5 else WalletV4R2
     version_str = "W5" if ver_num == 5 else "v4r2"
     if mode == "bip39":
@@ -710,15 +867,14 @@ def verify_and_log(
             return False
         wallet, _, _, _ = cls.from_mnemonic(_DUMMY_CLIENT, phrase_words)
 
-    uq = wallet.address.to_str(is_bounceable=False)
-    eq = wallet.address.to_str(is_bounceable=True)
+    uq = wallet.address.to_str(is_bounceable=False, is_test_only=is_test)
+    eq = wallet.address.to_str(is_bounceable=True, is_test_only=is_test)
     matched = eq if bounce else uq
 
     phrase = " ".join(phrase_words)
-    time_line = f"TIME: {elapsed_s:.2f}s\n" if elapsed_s > 0 else ""
     msg = (
         f"\n{'='*64}\n"
-        f"FOUND [{mode.upper()} | {version_str}] {matched}\n"
+        f"FOUND [{mode.upper()} | {version_str} | {network}] {matched}\n"
         f"UQ (non-bounceable): {uq}\n"
         f"EQ (bounceable):     {eq}\n"
         f"{len(phrase_words)} WORDS: {phrase}\n"
@@ -732,7 +888,7 @@ def verify_and_log(
 
 
 def run_self_test(runner, cpu_lib):
-    print(f"Running {runner.backend_name} ({runner.device_name}) vs CPU self-test (ton24 + bip39_12)...", flush=True)
+    print(f"Running {runner.backend_name} ({runner.device_name}) vs CPU self-test (ton24 + bip39_12 + WalletTg)...", flush=True)
     cnt = 64
     d_idx = runner.alloc(cnt * 12 * 2)
     d_keys = runner.alloc(cnt * 32)
@@ -748,8 +904,9 @@ def run_self_test(runner, cpu_lib):
         _, cpu_priv = multichain_mnemonic_to_private_key(phrase)
         assert keys_b[i * 32 : (i + 1) * 32] == cpu_priv[:32], f"BIP39/SLIP-0010 key mismatch at {i}"
 
+    phrase0 = [words[h_idx[j]] for j in range(12)]
     w5_0 = WalletV5R1.from_mnemonic(
-        _DUMMY_CLIENT, [words[h_idx[j]] for j in range(12)], mnemonic_type=MnemonicType.MULTICHAIN
+        _DUMMY_CLIENT, phrase0, mnemonic_type=MnemonicType.MULTICHAIN
     )[0].address.to_str(is_bounceable=False)
     suf = w5_0[-4:].lower().encode()
     hits = (VanityHit * 8)()
@@ -757,6 +914,16 @@ def run_self_test(runner, cpu_lib):
     w4h = (ctypes.c_uint8 * 32).from_buffer_copy(W4_CODE_HASH)
     nhits = cpu_lib.check_batch_mt(h_keys, cnt, suf, len(suf), 1 | 4, w5h, W5_CODE_DEPTH, w4h, W4_CODE_DEPTH, 4, hits, 8)
     assert nhits >= 1 and hits[0].idx == 0 and hits[0].ver == 5 and hits[0].bounce == 0, f"C checker failed: nhits={nhits}"
+
+    # Verify WalletTg derivation + check_pattern_mt
+    _, tg_pub0 = phrase_to_keypair(phrase0)
+    tg_0 = wallet_tg_address(tg_pub0, network="mainnet", bounceable=False)
+    pat_pos = (ctypes.c_int * 6)(2, 3, 44, 45, 46, 47)
+    pat_ch = (tg_0[2:4] + tg_0[-4:]).encode("ascii")
+    nhits_tg = cpu_lib.check_pattern_mt(
+        h_keys, cnt, pat_pos, pat_ch, 6, 32 | 4 | 16, w5h, W5_CODE_DEPTH, w4h, W4_CODE_DEPTH, 4, hits, 8
+    )
+    assert nhits_tg >= 1 and hits[0].idx == 0 and hits[0].ver == 6 and hits[0].bounce == 0, f"WalletTg checker failed: {nhits_tg}"
 
     cand_size = 48 + 64
     d_valid = runner.alloc(1024 * cand_size)
@@ -776,16 +943,23 @@ def run_self_test(runner, cpu_lib):
         assert mnemonic_is_valid(phrase), f"TON24 invalid phrase at {i}"
         _, cpu_priv = mnemonic_to_private_key(phrase)
         assert bytes(h_seeds[i * 32 : (i + 1) * 32]) == cpu_priv[:32], f"TON24 seed mismatch at {i}"
-    print(f"Self-test PASSED 100% ({runner.backend_name} + BIP39-12 + SLIP-0010 + TON24 + checker + tonutils).", flush=True)
+    print(f"Self-test PASSED 100% ({runner.backend_name} + BIP39-12 + SLIP-0010 + TON24 + WalletTg + checker).", flush=True)
 
 
 def run_search(args):
+    prefix = getattr(args, "prefix", "") or ""
+    suffix = getattr(args, "suffix", "") or ""
+    mask = getattr(args, "mask", "") or ""
+    network = getattr(args, "network", "mainnet") or "mainnet"
+
     if not args.test:
-        bad = [c for c in args.suffix if c not in BASE64URL_CHARS]
-        if bad:
-            raise ValueError(f"Suffix contains invalid base64url chars: {bad}")
-        if not args.suffix or len(args.suffix) > 48:
-            raise ValueError("Suffix length must be 1..48")
+        if not prefix and not suffix and not mask:
+            suffix = "osint"
+        positions, pat_chars, pat_label = build_pattern_arrays(
+            prefix=prefix, suffix=suffix, mask=mask, case_sensitive=args.case_sensitive
+        )
+        if args.version == "tg" and args.mode != "bip39":
+            raise ValueError("Telegram Wallet (WalletTg) requires --mode bip39 (12+12 words)")
 
     cpu_lib = load_cpu_checker()
     runner = create_gpu_runner(args.backend, args.device)
@@ -796,18 +970,23 @@ def run_search(args):
             return
 
         flags = 0
-        if args.version in ("w5", "both"):
+        if args.version in ("w5", "both", "all"):
             flags |= 1
-        if args.version in ("v4r2", "both"):
+        if args.version in ("v4r2", "both", "all"):
             flags |= 2
+        if args.version in ("tg", "all"):
+            flags |= 32
         if args.bounceable in ("uq", "both"):
             flags |= 4
         if args.bounceable in ("eq", "both"):
             flags |= 8
         if args.case_sensitive:
             flags |= 16
+        if network == "testnet":
+            flags |= 64
 
-        target = args.suffix.encode("ascii") if args.case_sensitive else args.suffix.lower().encode("ascii")
+        pat_len = len(positions)
+        pat_pos_arr = (ctypes.c_int * pat_len)(*positions)
         w5h = (ctypes.c_uint8 * 32).from_buffer_copy(W5_CODE_HASH)
         w4h = (ctypes.c_uint8 * 32).from_buffer_copy(W4_CODE_HASH)
 
@@ -833,7 +1012,7 @@ def run_search(args):
             h_seeds = (ctypes.c_uint8 * (max_valid * 32))()
 
         print(
-            f"Searching suffix='{args.suffix}' mode={args.mode} version={args.version} "
+            f"Searching pattern='{pat_label}' mode={args.mode} version={args.version} network={network} "
             f"bounce={args.bounceable} case={args.case_sensitive} backend={runner.backend_name} ({runner.device_name}) "
             f"batch={batch} threads={args.threads}",
             flush=True,
@@ -851,8 +1030,8 @@ def run_search(args):
                 runner.launch_bip39(batch_key, batch, d_idx, d_keys)
                 runner.dtoh(h_keys, d_keys, batch * 32)
                 cnt = batch
-                nhits = cpu_lib.check_batch_mt(
-                    h_keys, cnt, target, len(target), flags,
+                nhits = cpu_lib.check_pattern_mt(
+                    h_keys, cnt, pat_pos_arr, pat_chars, pat_len, flags,
                     w5h, W5_CODE_DEPTH, w4h, W4_CODE_DEPTH,
                     args.threads, hits, max_hits,
                 )
@@ -863,7 +1042,7 @@ def run_search(args):
                     for k in range(nhits):
                         h = hits[k]
                         phrase = [words[h_idx[h.idx * 12 + j]] for j in range(12)]
-                        if verify_and_log(phrase, "bip39", h.ver, h.bounce, args.out, time.time() - t_start):
+                        if verify_and_log(phrase, "bip39", h.ver, h.bounce, args.out, time.time() - t_start, network=network):
                             found += 1
                             if args.count > 0 and found >= args.count:
                                 return
@@ -871,8 +1050,8 @@ def run_search(args):
                 cnt = runner.launch_find(batch_key, batch, max_valid, d_valid, d_count)
                 runner.launch_derive(d_valid, cnt, d_seeds)
                 runner.dtoh(h_seeds, d_seeds, cnt * 32)
-                nhits = cpu_lib.check_batch_mt(
-                    h_seeds, cnt, target, len(target), flags,
+                nhits = cpu_lib.check_pattern_mt(
+                    h_seeds, cnt, pat_pos_arr, pat_chars, pat_len, flags,
                     w5h, W5_CODE_DEPTH, w4h, W4_CODE_DEPTH,
                     args.threads, hits, max_hits,
                 )
@@ -884,7 +1063,7 @@ def run_search(args):
                     for k in range(nhits):
                         h = hits[k]
                         idxs = struct.unpack_from("<24H", valid_bytes, h.idx * cand_size)
-                        if verify_and_log([words[j] for j in idxs], "ton24", h.ver, h.bounce, args.out, time.time() - t_start):
+                        if verify_and_log([words[j] for j in idxs], "ton24", h.ver, h.bounce, args.out, time.time() - t_start, network=network):
                             found += 1
                             if args.count > 0 and found >= args.count:
                                 return
@@ -907,9 +1086,12 @@ def main():
     parser.add_argument("--backend", choices=["auto", "cuda", "opencl"], default="auto", help="GPU backend (auto tries CUDA then OpenCL)")
     parser.add_argument("--device", type=int, default=-1, help="GPU device index (-1 = auto)")
     parser.add_argument("--mode", choices=["bip39", "ton24"], default="bip39", help="bip39 (12 words, 100x faster) or ton24 (24 words)")
-    parser.add_argument("--suffix", default="osint", help="Target address suffix")
+    parser.add_argument("--suffix", default="", help="Target address suffix")
+    parser.add_argument("--prefix", default="", help="Target address prefix after UQ/EQ (1st char must be A-D)")
+    parser.add_argument("--mask", default="", help="48-char address mask with '.' or '*' wildcards")
     parser.add_argument("--case-sensitive", action="store_true", help="Match exact letter case")
-    parser.add_argument("--version", choices=["w5", "v4r2", "both"], default="both", help="Wallet version")
+    parser.add_argument("--version", choices=["w5", "v4r2", "both", "tg", "all"], default="both", help="Wallet version (tg = Telegram Wallet 12+12)")
+    parser.add_argument("--network", choices=["mainnet", "testnet"], default="mainnet", help="TON network")
     parser.add_argument("--bounceable", choices=["uq", "eq", "both"], default="both", help="Check UQ, EQ or both")
     parser.add_argument("--batch", type=int, default=0, help="Batch size (default: 262144 for bip39, 2097152 for ton24)")
     parser.add_argument("--threads", type=int, default=os.cpu_count() or 8, help="CPU checker threads")

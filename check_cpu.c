@@ -5,6 +5,10 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifdef USE_LIBSODIUM
+  #include <sodium.h>
+#endif
+
 #ifdef _WIN32
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>
@@ -270,6 +274,10 @@ static void scalarmult_base(gf p[4], const uint8_t *s) {
     }
 }
 static void ed25519_pk_from_seed(uint8_t pk[32], const uint8_t seed[32]) {
+#ifdef USE_LIBSODIUM
+    uint8_t sk[64];
+    crypto_sign_ed25519_seed_keypair(pk, sk, seed);
+#else
     uint8_t d[64];
     sha512_32(seed, d);
     d[0] &= 248;
@@ -284,6 +292,7 @@ static void ed25519_pk_from_seed(uint8_t pk[32], const uint8_t seed[32]) {
     uint8_t xb[32];
     pack25519(xb, tx);
     pk[31] ^= (uint8_t)((xb[0] & 1) << 7);
+#endif
 }
 
 /* ---- TON Vanity Check ---- */
@@ -311,11 +320,31 @@ static void encode_b64url_36(const uint8_t raw[36], char out[48]) {
     }
 }
 
+static const uint8_t TG_CODE_HASH[32] = {
+    0x91,0x49,0xae,0x51,0xc1,0xe4,0x68,0x97,0x10,0xce,0xbf,0x78,0x30,0x29,0x7b,0x16,
+    0xac,0xfb,0xad,0xb3,0x63,0xa9,0x20,0xa5,0x37,0x89,0x3e,0x7f,0xfe,0xec,0xa7,0x68
+};
+
 static int matches_suffix(const char addr[48], const char *suffix, int slen, int case_sensitive) {
     int off = 48 - slen;
     for (int i = 0; i < slen; i++) {
         char a = addr[off + i];
         char b = suffix[i];
+        if (!case_sensitive) {
+            if (a >= 'A' && a <= 'Z') a += 32;
+            if (b >= 'A' && b <= 'Z') b += 32;
+        }
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static int matches_pattern(const char addr[48], const int *pat_pos, const char *pat_chars, int pat_len, int case_sensitive) {
+    for (int i = 0; i < pat_len; i++) {
+        int pos = pat_pos[i];
+        if (pos < 0 || pos >= 48) return 0;
+        char a = addr[pos];
+        char b = pat_chars[i];
         if (!case_sensitive) {
             if (a >= 'A' && a <= 'Z') a += 32;
             if (b >= 'A' && b <= 'Z') b += 32;
@@ -337,6 +366,9 @@ typedef struct {
     int end;
     const char *suffix;
     int slen;
+    const int *pat_pos;
+    const char *pat_chars;
+    int pat_len;
     int flags;
     const uint8_t *w5_code_hash;
     uint16_t w5_code_depth;
@@ -368,11 +400,12 @@ static inline int atomic_load_hit(const WorkerArgs *wa) {
 }
 
 static void check_addr(const uint8_t account_id[32], int ver, WorkerArgs *wa, int idx) {
+    int is_testnet = (wa->flags & 64) ? 0x80 : 0x00;
     for (int b = 0; b < 2; b++) {
         if (b == 0 && !(wa->flags & 4)) continue;
         if (b == 1 && !(wa->flags & 8)) continue;
         uint8_t raw[36];
-        raw[0] = b ? 0x11 : 0x51;
+        raw[0] = (uint8_t)((b ? 0x11 : 0x51) | is_testnet);
         raw[1] = 0x00;
         memcpy(raw + 2, account_id, 32);
         uint16_t crc = crc16_ccitt(raw, 34);
@@ -380,7 +413,10 @@ static void check_addr(const uint8_t account_id[32], int ver, WorkerArgs *wa, in
         raw[35] = (uint8_t)(crc & 0xff);
         char b64[48];
         encode_b64url_36(raw, b64);
-        if (matches_suffix(b64, wa->suffix, wa->slen, wa->flags & 16)) {
+        int ok = wa->pat_pos
+            ? matches_pattern(b64, wa->pat_pos, wa->pat_chars, wa->pat_len, wa->flags & 16)
+            : matches_suffix(b64, wa->suffix, wa->slen, wa->flags & 16);
+        if (ok) {
             int slot = atomic_inc_hit(wa);
             if (slot < wa->max_hits) {
                 wa->hits[slot].idx = idx;
@@ -429,6 +465,22 @@ static void run_worker(WorkerArgs *wa) {
             sha256_mem(si, 71, acc);
             check_addr(acc, 4, wa, idx);
         }
+
+        if (wa->flags & 32) {
+            /* WalletTg: 41-byte storage { 0x00:uint8, seqno=0:uint32, subwalletId:uint32, pubkey:256 } */
+            uint8_t buf[43] = {0x00, 0x52, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7f, 0xff, 0x7f, 0x11};
+            if (wa->flags & 64) buf[10] = 0xfd; /* testnet subwalletId 0x7fff7ffd */
+            memcpy(buf + 11, pk, 32);
+            uint8_t dhash[32], acc[32];
+            sha256_mem(buf, 43, dhash);
+            uint8_t si[71];
+            si[0] = 0x02; si[1] = 0x01; si[2] = 0x34;
+            si[3] = 0; si[4] = 0; si[5] = 0; si[6] = 0; /* depth 0 for both refs */
+            memcpy(si + 7, TG_CODE_HASH, 32);
+            memcpy(si + 39, dhash, 32);
+            sha256_mem(si, 71, acc);
+            check_addr(acc, 6, wa, idx);
+        }
     }
 }
 
@@ -438,15 +490,22 @@ static DWORD WINAPI worker_fn(LPVOID arg) { run_worker((WorkerArgs *)arg); retur
 static void *worker_fn(void *arg) { run_worker((WorkerArgs *)arg); return NULL; }
 #endif
 
-EXPORT int check_batch_mt(
+static int run_workers_mt(
     const uint8_t *seeds, int count,
-    const char *suffix, int slen, int flags,
+    const char *suffix, int slen,
+    const int *pat_pos, const char *pat_chars, int pat_len,
+    int flags,
     const uint8_t *w5_code_hash, uint16_t w5_code_depth,
     const uint8_t *w4_code_hash, uint16_t w4_code_depth,
     int nthreads, VanityHit *out_hits, int max_hits
 ) {
-    if (!seeds || !suffix || !w5_code_hash || !w4_code_hash || !out_hits) return -3;
-    if (slen <= 0 || slen > 48 || count < 0 || max_hits <= 0) return -3;
+    if (!seeds || !w5_code_hash || !w4_code_hash || !out_hits) return -3;
+    if (pat_pos) {
+        if (!pat_chars || pat_len <= 0 || pat_len > 48) return -3;
+    } else {
+        if (!suffix || slen <= 0 || slen > 48) return -3;
+    }
+    if (count < 0 || max_hits <= 0) return -3;
     if (count == 0) return 0;
     if (nthreads < 1) nthreads = 1;
     if (nthreads > 32) nthreads = 32;
@@ -470,7 +529,7 @@ EXPORT int check_batch_mt(
         if (e > count) e = count;
         if (s >= e) break;
         args[created] = (WorkerArgs){
-            seeds, s, e, suffix, slen, flags,
+            seeds, s, e, suffix, slen, pat_pos, pat_chars, pat_len, flags,
             w5_code_hash, w5_code_depth, w4_code_hash, w4_code_depth,
             out_hits, max_hits, &hit_count
         };
@@ -493,7 +552,34 @@ EXPORT int check_batch_mt(
     for (int t = 0; t < created; t++) pthread_join(th[t], NULL);
 #endif
     if (err != 0) return err;
-
     int total = (int)hit_count;
-    return (total > max_hits) ? max_hits : total;
+    return total > max_hits ? max_hits : total;
+}
+
+EXPORT int check_batch_mt(
+    const uint8_t *seeds, int count,
+    const char *suffix, int slen, int flags,
+    const uint8_t *w5_code_hash, uint16_t w5_code_depth,
+    const uint8_t *w4_code_hash, uint16_t w4_code_depth,
+    int nthreads, VanityHit *out_hits, int max_hits
+) {
+    return run_workers_mt(
+        seeds, count, suffix, slen, NULL, NULL, 0, flags,
+        w5_code_hash, w5_code_depth, w4_code_hash, w4_code_depth,
+        nthreads, out_hits, max_hits
+    );
+}
+
+EXPORT int check_pattern_mt(
+    const uint8_t *seeds, int count,
+    const int *pat_pos, const char *pat_chars, int pat_len, int flags,
+    const uint8_t *w5_code_hash, uint16_t w5_code_depth,
+    const uint8_t *w4_code_hash, uint16_t w4_code_depth,
+    int nthreads, VanityHit *out_hits, int max_hits
+) {
+    return run_workers_mt(
+        seeds, count, NULL, 0, pat_pos, pat_chars, pat_len, flags,
+        w5_code_hash, w5_code_depth, w4_code_hash, w4_code_depth,
+        nthreads, out_hits, max_hits
+    );
 }

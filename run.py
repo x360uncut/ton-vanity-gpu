@@ -5,17 +5,27 @@ from types import SimpleNamespace
 from ton_vanity import BASE64URL_CHARS, run_search
 
 
-def ask_suffix() -> str:
+def ask_pattern() -> tuple[str, str]:
     while True:
-        raw = input("Какие символы в конце адреса нужны (например, osint): ").strip()
-        if not raw or len(raw) > 48:
-            print("Нужно от 1 до 48 символов.")
+        prefix = input("Префикс после UQ (Enter чтобы пропустить, 1-й символ только A-D): ").strip()
+        if prefix:
+            bad = [c for c in prefix if c not in BASE64URL_CHARS]
+            if bad:
+                print(f"Недопустимые символы: {''.join(bad)}")
+                continue
+            if prefix[0].upper() not in ("A", "B", "C", "D"):
+                print("Первый символ префикса (3-й символ адреса) может быть только A, B, C или D.")
+                continue
+        suffix = input("Суффикс в конце адреса (Enter чтобы пропустить, например gram): ").strip()
+        if suffix:
+            bad = [c for c in suffix if c not in BASE64URL_CHARS]
+            if bad:
+                print(f"Недопустимые символы: {''.join(bad)}")
+                continue
+        if not prefix and not suffix:
+            print("Нужно указать хотя бы префикс или суффикс.")
             continue
-        bad = [c for c in raw if c not in BASE64URL_CHARS]
-        if bad:
-            print(f"Недопустимые символы для TON-адреса: {''.join(bad)} (разрешены A-Z, a-z, 0-9, -, _)")
-            continue
-        return raw
+        return prefix, suffix
 
 
 def ask_case_sensitive() -> bool:
@@ -23,18 +33,33 @@ def ask_case_sensitive() -> bool:
     return ans in ("y", "yes", "д", "да")
 
 
-def ask_strict_w5() -> bool:
+def ask_version() -> tuple[str, str]:
     while True:
-        ans = input("Искать во всех форматах (быстрее в ~4x) или строго W5 UQ? [1=все (Enter) / 2=строго W5 UQ]: ").strip().lower()
+        ans = input(
+            "Формат кошелька:\n"
+            "  1 = Tonkeeper все (W5 + v4r2, быстрее в ~4x) [Enter]\n"
+            "  2 = Tonkeeper строго W5 UQ\n"
+            "  3 = Telegram Wallet (WalletTg, 24 слова с ротацией ключа)\n"
+            "Выбор [1/2/3]: "
+        ).strip().lower()
         if ans in ("", "1", "все", "all", "both"):
-            return False
-        if ans in ("2", "w5", "w5 uq", "uq", "ц5"):
-            return True
-        print("Введи 1 (все форматы) или 2 (строго W5 UQ).")
+            return "both", "both"
+        if ans in ("2", "w5", "w5 uq", "uq"):
+            return "w5", "uq"
+        if ans in ("3", "tg", "telegram"):
+            return "tg", "uq"
+        print("Введи 1, 2 или 3.")
 
 
-def estimate_odds(suffix: str, case_sensitive: bool) -> int:
+def estimate_odds(prefix: str, suffix: str, case_sensitive: bool) -> int:
     odds = 1
+    for i, c in enumerate(prefix):
+        if i == 0:
+            odds *= 4
+        elif not case_sensitive and c.isalpha():
+            odds *= 32
+        else:
+            odds *= 64
     for c in suffix:
         if not case_sensitive and c.isalpha():
             odds *= 32
@@ -44,23 +69,28 @@ def estimate_odds(suffix: str, case_sensitive: bool) -> int:
 
 
 def main():
-    print("TON Vanity Generator (12 слов для Tonkeeper, GPU)\n")
+    print("TON Vanity Generator (GPU)\n")
     try:
-        suffix = ask_suffix()
+        prefix, suffix = ask_pattern()
         case_sensitive = ask_case_sensitive()
-        strict_w5 = ask_strict_w5()
+        version, bounceable = ask_version()
 
-        odds = estimate_odds(suffix, case_sensitive)
-        if not strict_w5:
+        odds = estimate_odds(prefix, suffix, case_sensitive)
+        if version == "both" and bounceable == "both":
             odds = max(1, odds // 4)
         print(f"\nШанс на 1 попытку: ~1 к {odds:,}. Запускаю подбор на GPU...\n", flush=True)
 
         args = SimpleNamespace(
+            backend="auto",
+            device=-1,
             mode="bip39",
+            prefix=prefix,
             suffix=suffix,
+            mask="",
+            network="mainnet",
             case_sensitive=case_sensitive,
-            version="w5" if strict_w5 else "both",
-            bounceable="uq" if strict_w5 else "both",
+            version=version,
+            bounceable=bounceable,
             batch=0,
             threads=os.cpu_count() or 8,
             sleep=0.0,

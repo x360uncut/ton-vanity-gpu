@@ -8,3 +8,4 @@ found_wallets.txt
 bot.env
 *.env
 .DS_Store
+tg_pending.json
